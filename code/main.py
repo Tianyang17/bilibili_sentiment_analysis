@@ -1,149 +1,193 @@
-import re
+"""Run Bilibili danmaku and comment analysis."""
+
+from __future__ import annotations
+
+import argparse
 import time
-import warnings
-import os
-from os.path import join, exists
+from collections.abc import Sequence
+from pathlib import Path
+
 import pandas as pd
-from typing import Dict
+import requests
+from comments import get_comments
+from get_barrage import barrage_keywords, barrage_num, get_barrage, top_segment
+from sentiment_analyse import sentiment_analyse, sentiment_trend
 from utils import (
-    set_path,
-    get_xml_url
-)
-from get_barrage import (
-    get_barrage,
-    barrage_num,
-    top_segment,
-    barrgae_keywords
-)
-from sentiment_analyse import (
-    sentiment_analyse,
-    sentiment_trend
+    DEFAULT_FONT_PATH,
+    DEFAULT_HEADERS,
+    PROJECT_ROOT,
+    choose_segment,
+    get_video_info,
+    resolve_font_path,
+    resolve_result_path,
 )
 from visualize import (
+    generate_word_cloud,
     visualize_barrage_num,
     visualize_sentiment_trend,
-    generate_word_cloud
 )
 from word_frequency import count_word_frequency
 
-# Ignore warnings
-warnings.filterwarnings('ignore')
-
 
 def main(
-        url: str,
-        headers: Dict[str, str],
-        save_fig: bool,
-        segment: int = 15,
-        maskpath: str = None,
-        mask: bool = False,
-        resultpath: str = None
-) -> None:
+    url: str,
+    segment: int | None = None,
+    resultpath: str | Path | None = None,
+    fontpath: str | Path | None = None,
+) -> Path:
+    """Analyze one Bilibili video.
 
-    start_time = time.time()
+    Args:
+        url (str): Bilibili video URL containing a BV identifier.
+        segment (int | None): Danmaku interval in seconds. Calculated from
+            duration when omitted.
+        resultpath (str | Path | None): Base directory for generated files.
+        fontpath (str | Path | None): Font used for the word cloud.
 
-    xml_url = get_xml_url(
-        url=url,
-        headers=headers
-    )
-    cid = re.findall(r'com/(.*).xml', xml_url)[0]
-    resultpath = set_path(resultpath)
-    resultpath = join(resultpath, cid)
-    if not exists(resultpath):
-        os.makedirs(resultpath)
-
-    barrage = get_barrage(
-        url=url,
-        headers=headers,
-        type_='Video'
-    )
-    df_segment = barrage_num(
-        barrage_times=barrage['time'],
-        segment=segment
-    )
-    visualize_barrage_num(
-        data=df_segment,
-        segment=segment,
-        save=save_fig,
-        savepath=join(resultpath, 'barrage_num.png')
+    Returns:
+        Path: The directory containing the generated results.
+    """
+    started = time.time()
+    info = get_video_info(url, DEFAULT_HEADERS)
+    cid, duration = info["cid"], info.get("duration", 0)
+    segment = segment or choose_segment(duration)
+    output = resolve_result_path(resultpath) / str(cid)
+    output.mkdir(parents=True, exist_ok=True)
+    font = resolve_font_path(fontpath)
+    print(
+        f"Video: {info.get('title', '') or info.get('bvid', '')} (duration: {duration}s, segment: {segment}s)"
     )
 
-    # Get the content of the part with the largest number of barrage
-    # And the top ten keywords with the highest weight
-    top_segment_text, top_segment_keywords = top_segment(
-        url=url,
-        headers=headers,
-        segment=segment
-    )
+    barrage = get_barrage(url, DEFAULT_HEADERS, "Video", cid=cid)
+    barrage.to_csv(output / "barrage.csv", index=False)
+    if barrage.empty:
+        print("No danmaku found; danmaku charts and word cloud were not generated.")
+        pd.DataFrame(columns=["time", "content"]).to_csv(
+            output / "real_time_barrage.csv", index=False
+        )
+    else:
+        segments = barrage_num(barrage["time"], segment, duration)
+        segments.to_csv(output / "barrage_num.csv", index=False)
+        visualize_barrage_num(segments, segment, output / "barrage_num.png")
+        top_text, top_keywords = top_segment(barrage, segment, duration)
+        top_text.to_csv(output / "top_segment_barrage.csv", index=False)
+        (output / "top_segment_keywords.txt").write_text(
+            "\n".join(top_keywords), encoding="utf-8"
+        )
+        get_barrage(url, DEFAULT_HEADERS, "Real", cid=cid).to_csv(
+            output / "real_time_barrage.csv", index=False
+        )
+        sentiment = sentiment_analyse(barrage)
+        pd.concat(
+            [barrage["content"].reset_index(drop=True), sentiment], axis=1
+        ).to_csv(output / "sentiment_trend.csv", index=False)
+        trend = sentiment_trend(barrage, segment, duration)
+        trend.to_csv(output / "sentiment_by_segment.csv", index=False)
+        visualize_sentiment_trend(trend, segment, output / "sentiment_trend.png")
+        barrage_keywords(barrage).to_csv(output / "barrage_keywords.csv", index=False)
+        word_frequency = count_word_frequency(barrage)
+        word_frequency.to_csv(output / "barrage_word_frequency.csv", index=False)
+        generate_word_cloud(word_frequency, font, output / "word_cloud.png")
+        print(
+            "Generated danmaku files: barrage_num.png, sentiment_trend.png, "
+            "word_cloud.png, and barrage_word_frequency.csv"
+        )
 
-    top_segment_text.to_csv(
-        join(resultpath, 'top_segment_barrage.csv'),
-        index=False
+    if info.get("aid"):
+        try:
+            comments, total = get_comments(info["aid"], DEFAULT_HEADERS)
+        except (requests.RequestException, RuntimeError) as error:
+            comments, total = pd.DataFrame(), None
+            print(f"Failed to fetch comments: {error}")
+        comments.to_csv(output / "comments.csv", index=False)
+        if comments.empty:
+            print(
+                "No comments found; the video may have no comments or the comment API may be temporarily unavailable."
+            )
+        else:
+            top_count = int((comments["depth"] == 0).sum())
+            reply_count = int((comments["depth"] >= 1).sum())
+            max_depth = int(comments["depth"].max())
+            comment_word_frequency = count_word_frequency(comments)
+            comment_word_frequency.to_csv(
+                output / "comments_word_frequency.csv", index=False
+            )
+            generate_word_cloud(
+                comment_word_frequency, font, output / "comments_word_cloud.png"
+            )
+            print(
+                f"Fetched comments: {top_count} top-level comments and {reply_count} replies "
+                f"(maximum depth: {max_depth}, API total: {total})"
+            )
+            print(
+                "Generated comment files: comments_word_cloud.png and "
+                "comments_word_frequency.csv"
+            )
+    print(
+        f"Analysis complete. Results: {output} (elapsed: {time.time() - started:.1f}s)"
     )
+    return output
 
-    with open(join(resultpath, 'top_segment_keywords.txt'), 'w') as f:
-        for keyword in top_segment_keywords:
-            f.write(f'{keyword}\n')
 
-    # Get the actual time of the barrage and the content of it
-    real_time_barrage = get_barrage(
-        url=url,
-        headers=headers,
-        type_='Real'
-    )
+def _build_parser() -> argparse.ArgumentParser:
+    """Build the command-line parser with required and optional groups.
 
-    real_time_barrage.to_csv(
-        join(resultpath, 'real_time_barrage.csv'),
-        index=False
+    Returns:
+        argparse.ArgumentParser: Configured command-line argument parser.
+    """
+    parser = argparse.ArgumentParser(
+        description="获取并分析 Bilibili 视频的弹幕和评论。",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    required = parser.add_argument_group("必填参数")
+    required.add_argument(
+        "url",
+        metavar="URL",
+        help="Bilibili 视频 URL，必须包含 BV 号。",
+    )
+    optional = parser.add_argument_group("选填参数")
+    optional.add_argument(
+        "--segment",
+        type=int,
+        default=None,
+        metavar="SECONDS",
+        help="弹幕分段长度（秒）；留空时根据视频时长自动计算。",
+    )
+    optional.add_argument(
+        "--resultpath",
+        type=Path,
+        default=PROJECT_ROOT / "result",
+        metavar="DIR",
+        help="结果输出目录。",
+    )
+    optional.add_argument(
+        "--fontpath",
+        type=Path,
+        default=DEFAULT_FONT_PATH,
+        metavar="FILE",
+        help="词云使用的字体文件。",
+    )
+    return parser
 
-    # sentiment analyse
-    sentiment_df = sentiment_analyse(
-        url=url,
-        headers=headers
-    )
-    sentiment_df = pd.concat([barrage['content'], sentiment_df], axis=1)
-    sentiment_df.to_csv(
-        join(resultpath, 'sentiment_trend.csv'),
-        index=False
-    )
 
-    # sentiment trend
-    num_tag = sentiment_trend(
-        url=url,
-        headers=headers,
-        segment=segment
-    )
-    visualize_sentiment_trend(
-        data=num_tag,
-        segment=segment,
-        save=save_fig,
-        savepath=join(resultpath, 'sentiment_trend.png')
-    )
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments.
 
-    # Keyword extraction for full text
-    keywords_df = barrgae_keywords(
-        url=url,
-        headers=headers
-    )
-    keywords_df.to_csv(
-        join(resultpath, 'barrage_keywords.csv'),
-        index=False)
+    Args:
+        argv (Sequence[str] | None): Optional argument sequence; ``None`` reads
+            arguments from ``sys.argv``.
 
-    # Word cloud
-    words_frequency = count_word_frequency(
-        url=url,
-        headers=headers
-    )
-    generate_word_cloud(
-        data=words_frequency,
-        mask=mask,
-        maskpath=maskpath,
-        save=save_fig,
-        savepath=join(resultpath, 'word_cloud.png')
-    )
+    Returns:
+        argparse.Namespace: Parsed command-line options.
+    """
+    return _build_parser().parse_args(argv)
 
-    end_time = time.time()
 
-    print('-' * 30 + 'Finished' + '-' * 30)
-    print('Total time used: %.2f seconds.' % (end_time - start_time))
+if __name__ == "__main__":
+    args = _parse_args()
+    main(
+        url=args.url,
+        segment=args.segment,
+        resultpath=args.resultpath,
+        fontpath=args.fontpath,
+    )

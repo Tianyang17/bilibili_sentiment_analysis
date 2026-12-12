@@ -1,90 +1,69 @@
+"""Sentiment analysis for an already fetched danmaku DataFrame."""
+
+from __future__ import annotations
+
 import pandas as pd
-import numpy as np
-from typing import Dict
+from get_barrage import barrage_num
 from snownlp import SnowNLP
-from get_barrage import get_barrage
 
 
-def sentiment_analyse(
-        url: str,
-        headers: Dict[str, str]
-) -> pd.DataFrame:
+def sentiment_analyse(barrage: pd.DataFrame) -> pd.DataFrame:
+    """Classify the sentiment of each danmaku message.
 
-    barrage = get_barrage(
-        url=url,
-        headers=headers,
-        type_='Video'
-    )
-    content = list(barrage['content'])
+    Args:
+        barrage (pd.DataFrame): Danmaku records with a ``content`` column.
 
-    scoreList = []
-    tagList = []
-    sentiment_df = pd.DataFrame()
-
-    for comment in content:
-        tag = ''
-        sentiments_score = SnowNLP(comment).sentiments
-        if sentiments_score < 0.5:
-            tag = 'negtive'
-        elif sentiments_score > 0.5:
-            tag = 'positive'
-        else:
-            tag = 'neutral'
-        scoreList.append(round(sentiments_score, 2))
-        tagList.append(tag)
-
-    sentiment_df['score'] = scoreList
-    sentiment_df['tag'] = tagList
-
-    return sentiment_df
+    Returns:
+        pd.DataFrame: Sentiment score and label for each message.
+    """
+    rows = []
+    for comment in barrage.get("content", pd.Series(dtype=str)).astype(str):
+        score = SnowNLP(comment).sentiments
+        rows.append(
+            {
+                "score": round(score, 2),
+                "tag": "negative"
+                if score < 0.5
+                else "positive"
+                if score > 0.5
+                else "neutral",
+            }
+        )
+    return pd.DataFrame(rows, columns=["score", "tag"])
 
 
 def sentiment_trend(
-        url: str,
-        headers: Dict[str, str],
-        segment: int
+    barrage: pd.DataFrame, segment: int, duration: float | None = None
 ) -> pd.DataFrame:
+    """Aggregate sentiment labels by playback segment.
 
-    barrage = get_barrage(
-        url=url,
-        headers=headers,
-        type_='Video'
+    Args:
+        barrage (pd.DataFrame): Danmaku records with a ``time`` column.
+        segment (int): Segment length in seconds.
+        duration (float | None): Optional full video duration in seconds.
+
+    Returns:
+        pd.DataFrame: Positive, neutral, and negative counts by segment.
+    """
+    columns = ["positive", "neutral", "negative", "segment_range"]
+    if barrage.empty:
+        return pd.DataFrame(columns=columns)
+    sentiment = pd.concat(
+        [barrage[["time"]].reset_index(drop=True), sentiment_analyse(barrage)], axis=1
     )
-    sentiment_df = sentiment_analyse(
-        url=url,
-        headers=headers
-    )
-    sentiment_df = pd.concat(
-        [barrage['time'], sentiment_df],
-        axis=1
-    )
-
-    times = sentiment_df['time']
-    segment = segment
-    num_segment = int(np.ceil(times.max() / segment))
-
-    segmentList = []
-    for i in range(num_segment):
-        if i == 0:
-            start = 0
-            end = segment
-            segment_range = f'{start}-{end}'
-            segmentList.append(segment_range)
-        else:
-            start = segment * i + 1
-            end = segment * (i + 1)
-            segment_range = f'{start}-{end}'
-            segmentList.append(segment_range)
-
-    num_tag = pd.DataFrame(columns=['positive', 'neutral', 'negtive'])
-    for segment_range in segmentList:
-        start = segment_range.split('-')[0]
-        end = segment_range.split('-')[1]
-        select_df = sentiment_df[(int(start) <= sentiment_df['time']) &
-                                 (sentiment_df['time'] <= int(end))]
-        n_tag = pd.DataFrame(select_df['tag'].value_counts()).T
-        num_tag = pd.concat([num_tag, n_tag])
-    num_tag = num_tag.fillna(0)
-    num_tag['segment_range'] = segmentList
-
-    return num_tag
+    ranges = barrage_num(sentiment["time"], segment, duration)["segment"]
+    rows = []
+    for segment_range in ranges:
+        start, end = (int(value) for value in segment_range.split("-"))
+        counts = sentiment[(sentiment["time"] >= start) & (sentiment["time"] <= end)][
+            "tag"
+        ].value_counts()
+        rows.append(
+            {
+                "positive": int(counts.get("positive", 0)),
+                "neutral": int(counts.get("neutral", 0)),
+                "negative": int(counts.get("negative", 0)),
+                "segment_range": segment_range,
+            }
+        )
+    return pd.DataFrame(rows, columns=columns)
