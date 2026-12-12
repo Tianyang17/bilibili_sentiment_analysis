@@ -1,152 +1,126 @@
-import jieba
-import requests
+"""Fetch and summarize video danmaku."""
+
+from __future__ import annotations
+
 import jieba.analyse
-import pandas as pd
 import numpy as np
-from typing import (
-    Dict,
-    Tuple,
-    List
-)
+import pandas as pd
+import requests
 from bs4 import BeautifulSoup
-from utils import get_xml_url
+from utils import STOPWORDS_PATH, get_xml_url
 
 
 def get_barrage(
-        url: str,
-        headers: Dict[str, str],
-        type_: str
+    url: str, headers: dict[str, str], type_: str = "Video", cid: int | None = None
 ) -> pd.DataFrame:
+    """Fetch danmaku from a video.
 
-    xml_url = get_xml_url(
-        url=url,
-        headers=headers
-    )
+    Args:
+        url (str): Bilibili video URL.
+        headers (dict[str, str]): HTTP request headers.
+        type_ (str): ``Video`` for playback time or ``Real`` for send time.
+        cid (int | None): Optional content ID, fetched when omitted.
+
+    Returns:
+        pd.DataFrame: Danmaku records with ``time`` and ``content`` columns.
+    """
+    if type_ not in {"Video", "Real"}:
+        raise ValueError("type_ 只能是 Video 或 Real")
     response = requests.get(
-        xml_url,
-        headers=headers
+        get_xml_url(url, headers, cid=cid), headers=headers, timeout=20
     )
-    response.encoding = response.apparent_encoding
-    xml = response.text
-
-    soup = BeautifulSoup(xml, 'xml')
-    content_all = soup.find_all(name='d')
-
-    timeList = []
-    contentList = []
-    for comment in content_all:
-        data = comment.attrs['p']
-        if type_ == 'Video':
-            time = float(data.split(',')[0])
-        elif type_ == 'Real':
-            timeStamp = data.split(',')[4]
-            time = pd.to_datetime(timeStamp, unit='s')
-        else:
-            raise TypeError(f'{type_} is not defined.'
-                            'Available method are Video, Real.')
-
-        text = comment.text
-        timeList.append(time)
-        contentList.append(text)
-
-    barrage = pd.DataFrame({'time': timeList,
-                            'content': contentList})
-
-    return barrage
+    response.raise_for_status()
+    soup = BeautifulSoup(response.content, "xml")
+    rows = []
+    for comment in soup.find_all(name="d"):
+        values = comment.get("p", "").split(",")
+        if len(values) < 5:
+            continue
+        try:
+            value = (
+                float(values[0])
+                if type_ == "Video"
+                else pd.to_datetime(values[4], unit="s")
+            )
+        except (TypeError, ValueError):
+            continue
+        rows.append({"time": value, "content": comment.get_text()})
+    return pd.DataFrame(rows, columns=["time", "content"])
 
 
 def barrage_num(
-    barrage_times: pd.Series,
-    segment: int
+    barrage_times: pd.Series, segment: int, duration: float | None = None
 ) -> pd.DataFrame:
+    """Count danmaku in time segments.
 
-    num_segment = int(np.ceil(barrage_times.max() / segment))
-    segmentDict = {}
-    for i in range(num_segment):
-        if i == 0:
-            start = 0
-            end = segment
-            segment_range = f'{start}-{end}'
-            segmentDict[segment_range] = 0
-        else:
-            start = segment * i + 1
-            end = segment * (i + 1)
-            segment_range = f'{start}-{end}'
-            segmentDict[segment_range] = 0
+    Args:
+        barrage_times (pd.Series): Playback times in seconds.
+        segment (int): Segment length in seconds.
+        duration (float | None): Optional full video duration in seconds.
 
-    for segment_range in segmentDict.keys():
-        start_key = segment_range.split('-')[0]
-        end_key = segment_range.split('-')[1]
-        for time in barrage_times:
-            if int(start_key) <= round(time) <= int(end_key):
-                segmentDict[segment_range] = segmentDict[segment_range] + 1
-
-    df_segment = pd.DataFrame(
-        data=segmentDict.items(),
-        columns=['segment', 'num']
-    )
-
-    return df_segment
+    Returns:
+        pd.DataFrame: Segment labels and danmaku counts.
+    """
+    if segment <= 0:
+        raise ValueError("segment 必须大于 0")
+    valid_times = pd.to_numeric(barrage_times, errors="coerce").dropna()
+    max_time = float(valid_times.max()) if not valid_times.empty else 0
+    num_segment = max(1, int(np.ceil(max(float(duration or 0), max_time) / segment)))
+    ranges, counts = [], []
+    for index in range(num_segment):
+        start, end = index * segment, (index + 1) * segment
+        ranges.append(f"{start}-{end}")
+        counts.append(int(((valid_times >= start) & (valid_times <= end)).sum()))
+    return pd.DataFrame({"segment": ranges, "num": counts})
 
 
 def top_segment(
-        url: str,
-        headers: Dict[str, str],
-        segment: int
-) -> Tuple[pd.DataFrame, List[str]]:
+    barrage: pd.DataFrame, segment: int, duration: float | None = None
+) -> tuple[pd.DataFrame, list[str]]:
+    """Select the busiest segment and extract keywords.
 
-    barrage = get_barrage(
-        url=url,
-        headers=headers,
-        type_='Video'
+    Args:
+        barrage (pd.DataFrame): Danmaku records.
+        segment (int): Segment length in seconds.
+        duration (float | None): Optional full video duration in seconds.
+
+    Returns:
+        tuple[pd.DataFrame, list[str]]: Selected records and keywords.
+    """
+    if barrage.empty:
+        return barrage.copy(), []
+    segments = barrage_num(barrage["time"], segment, duration)
+    start, end = (
+        int(value)
+        for value in segments.loc[segments["num"].idxmax(), "segment"].split("-")
     )
-    df_segment = barrage_num(
-        barrage_times=barrage['time'],
-        segment=segment
-    )
-    segment_top_range = df_segment.loc[df_segment['num'].idxmax(), 'segment']
-
-    start = segment_top_range.split('-')[0]
-    end = segment_top_range.split('-')[1]
-    select_barrage = barrage[(int(start) <= barrage['time']) &
-                             (barrage['time'] <= int(end))]
-
-    sentence = '\n'.join(select_barrage['content'])
-    allowPOS = ('n', 'nr', 'ns', 'nz', 'v', 'vd', 'vn', 'a', 'q')
-    jieba.analyse.set_stop_words('../stopwords.txt')
+    selected = barrage[(barrage["time"] >= start) & (barrage["time"] <= end)]
+    jieba.analyse.set_stop_words(str(STOPWORDS_PATH))
     keywords = jieba.analyse.textrank(
-        sentence,
+        "\n".join(selected["content"].astype(str)),
         topK=10,
         withWeight=False,
-        allowPOS=allowPOS
+        allowPOS=("n", "nr", "ns", "nz", "v", "vd", "vn", "a", "q"),
     )
+    return selected, keywords
 
-    return select_barrage, keywords
 
+def barrage_keywords(barrage: pd.DataFrame) -> pd.DataFrame:
+    """Extract TextRank keywords from danmaku.
 
-def barrgae_keywords(
-        url: str,
-        headers: Dict[str, str]
-) -> pd.DataFrame:
+    Args:
+        barrage (pd.DataFrame): Danmaku records.
 
-    barrage = get_barrage(
-        url=url,
-        headers=headers,
-        type_='Video'
-    )
-    sentence = '\n'.join(barrage['content'])
-
-    allowPOS = ('n', 'nr', 'ns', 'nz', 'v', 'vd', 'vn', 'a', 'q')
-    jieba.analyse.set_stop_words('../stopwords.txt')
+    Returns:
+        pd.DataFrame: Keywords and their TextRank weights.
+    """
+    if barrage.empty:
+        return pd.DataFrame(columns=["key", "value of textrank"])
+    jieba.analyse.set_stop_words(str(STOPWORDS_PATH))
     keywords = jieba.analyse.textrank(
-        sentence,
+        "\n".join(barrage["content"].astype(str)),
         topK=10,
         withWeight=True,
-        allowPOS=allowPOS
+        allowPOS=("n", "nr", "ns", "nz", "v", "vd", "vn", "a", "q"),
     )
-    keywords_df = pd.DataFrame(
-        keywords,
-        columns=['key', 'value of textrank']
-    )
-
-    return keywords_df
+    return pd.DataFrame(keywords, columns=["key", "value of textrank"])

@@ -1,36 +1,22 @@
 import jieba
 import pandas as pd
-from typing import Dict
-from get_barrage import get_barrage
+from utils import STOPWORDS_PATH
 
 
-def count_word_frequency(
-        url: str,
-        headers: Dict[str, str]
-) -> pd.DataFrame:
+def count_word_frequency(barrage: pd.DataFrame) -> pd.DataFrame:
+    """Count words in a text DataFrame.
 
-    barrage = get_barrage(
-        url=url,
-        headers=headers,
-        type_='Video'
-    )
-    barrage = list(barrage['content'])
+    Args:
+        barrage (pd.DataFrame): Records with a ``content`` column.
 
-    with open('../stopwords.txt', 'r', encoding='utf-8') as f:
-        stopwords = f.read()
-
-    wordsDict = {}
-    for content in barrage:
-        temp_text = jieba.cut(content)
-        for word in temp_text:
-            if (word not in stopwords) and (not word.isdigit()) and\
-               (not word.islower()) and (not word.isupper()):
-                wordsDict[word] = wordsDict.get(word, 0) + 1
-            else:
-                pass
-    words_frequency = pd.DataFrame(
-        wordsDict.items(),
-        columns=['word', 'frequency']
-    )
-
-    return words_frequency
+    Returns:
+        pd.DataFrame: Word and frequency columns.
+    """
+    stopwords = set(STOPWORDS_PATH.read_text(encoding="utf-8").splitlines())
+    words: dict[str, int] = {}
+    for content in barrage.get("content", pd.Series(dtype=str)).astype(str):
+        for word in jieba.cut(content):
+            word = word.strip()
+            if word and word not in stopwords and not word.isdigit():
+                words[word] = words.get(word, 0) + 1
+    return pd.DataFrame(words.items(), columns=["word", "frequency"])
